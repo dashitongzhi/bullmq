@@ -57,3 +57,68 @@ const queueName = process.env.QUEUE_NAME ?? 'defaultQueue';
 But be sure this fallback is actually valid in your production workflow.
 
 Following these guidelines helps prevent obscure Lua script errors in BullMQ that stem from passing undefined or invalid arguments into Redis commands.
+
+### Worker Redis connection errors during startup
+
+A worker can fail before it has started processing jobs if Redis is unreachable, the Redis URL is invalid, credentials are wrong, or the underlying client rejects while BullMQ is initializing its internal connections. Register the worker error listener immediately after constructing the worker so startup connection failures are not missed.
+
+```typescript
+import { Worker } from 'bullmq';
+
+const worker = new Worker(
+  'paint',
+  async job => {
+    // Process the job here.
+  },
+  {
+    connection: {
+      host: process.env.REDIS_HOST ?? '127.0.0.1',
+      port: Number(process.env.REDIS_PORT ?? 6379),
+    },
+  },
+);
+
+worker.on('error', err => {
+  // Report the error to your logger or monitoring system.
+  // Do not let connection errors disappear during process startup.
+  console.error('BullMQ worker error', err);
+});
+```
+
+For applications that create workers during boot, keep the setup synchronous and attach the listener before awaiting other startup work. If you wrap worker creation in a factory function, return the worker only after the listener is registered.
+
+```typescript
+function createPaintWorker() {
+  const worker = new Worker('paint', async job => {
+    // Process the job here.
+  });
+
+  worker.on('error', err => {
+    console.error('Paint worker failed', err);
+  });
+
+  return worker;
+}
+```
+
+If you provide your own Redis client, also attach an error handler to that client before passing it to the worker. This is especially useful when the client validates credentials, TLS, DNS, or socket options while it is connecting.
+
+```typescript
+import { Worker } from 'bullmq';
+import IORedis from 'ioredis';
+
+const connection = new IORedis(process.env.REDIS_URL, {
+  maxRetriesPerRequest: null,
+});
+
+connection.on('error', err => {
+  console.error('Redis connection error', err);
+});
+
+const worker = new Worker('paint', async job => {}, { connection });
+worker.on('error', err => {
+  console.error('BullMQ worker error', err);
+});
+```
+
+In production, prefer failing fast and letting your process manager restart the worker when the initial connection configuration is invalid. Validate required environment variables before creating the worker, log connection errors with enough context to identify the Redis instance, and close the worker during shutdown so reconnect attempts stop cleanly.
